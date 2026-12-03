@@ -1,0 +1,314 @@
+name: Publish to PyPI
+
+on:
+  push:
+    tags:
+      - "v[0-9][0-9][0-9][0-9].[0-9]*.[0-9]*.[0-9]*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-tm-short-align
+  cancel-in-progress: false
+
+jobs:
+  check-release:
+    name: Check release version
+    runs-on: ubuntu-latest
+    outputs:
+      project: ${{ steps.release.outputs.project }}
+      publish: ${{ steps.release.outputs.publish }}
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - id: release
+        name: Read metadata and query PyPI
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check "setuptools-scm>=9.2"
+          python - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+          import tomllib
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
+          name = re.sub(r"[-_.]+", "-", project["name"]).lower()
+          version = subprocess.check_output(
+              [sys.executable, "-m", "setuptools_scm"],
+              text=True,
+          ).strip()
+          if not re.fullmatch(r"\d{4}\.\d{1,2}\.\d{1,2}\.\d+", version):
+              raise RuntimeError(
+                  "Release version must be an exact YYYY.MM.DD.N CalVer tag; "
+                  f"resolved {version!r}"
+              )
+
+          tags = subprocess.check_output(
+              ["git", "tag", "--points-at", "HEAD"],
+              text=True,
+          ).splitlines()
+          if f"v{version}" not in tags:
+              raise RuntimeError(
+                  f"HEAD must carry the exact release tag v{version}"
+              )
+          url = (
+              "https://pypi.org/pypi/"
+              f"{urllib.parse.quote(name, safe='')}/"
+              f"{urllib.parse.quote(version, safe='')}/json"
+          )
+          request = urllib.request.Request(
+              url,
+              headers={"User-Agent": "tm-short-align-release-check/1"},
+          )
+
+          try:
+              with urllib.request.urlopen(request, timeout=20) as response:
+                  status = response.status
+          except urllib.error.HTTPError as error:
+              if error.code == 404:
+                  status = 404
+              else:
+                  raise
+
+          if status == 200:
+              publish = "false"
+          elif status == 404:
+              publish = "true"
+          else:
+              raise RuntimeError(f"Unexpected PyPI status: {status}")
+
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
+              print(f"project={name}", file=output)
+              print(f"version={version}", file=output)
+              print(f"publish={publish}", file=output)
+          PY
+
+  build-sdist:
+    name: Build source distribution
+    needs: check-release
+    if: needs.check-release.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build sdist
+        run: |
+          python -m pip install --disable-pip-version-check build
+          python -m build --sdist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist-${{ github.run_id }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  build-wheels:
+    name: Build ${{ matrix.python }} manylinux wheel
+    needs: check-release
+    if: needs.check-release.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: cp310
+            build: cp310-manylinux_x86_64
+          - python: cp311
+            build: cp311-manylinux_x86_64
+          - python: cp312
+            build: cp312-manylinux_x86_64
+          - python: cp313
+            build: cp313-manylinux_x86_64
+          - python: cp314
+            build: cp314-manylinux_x86_64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: pypa/cibuildwheel@v3.3.1
+        env:
+          CIBW_BUILD: ${{ matrix.build }}
+          CIBW_BUILD_VERBOSITY: "1"
+        with:
+          output-dir: wheelhouse
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.python }}-${{ github.run_id }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+  assemble-release:
+    name: Assemble immutable release artifact
+    needs:
+      - check-release
+      - build-sdist
+      - build-wheels
+    if: needs.check-release.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sdist-${{ github.run_id }}
+          path: release/dist
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*-${{ github.run_id }}
+          path: release/dist
+          merge-multiple: true
+
+      - name: Freeze release manifest
+        run: |
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          dist = Path("release/dist")
+          files = sorted(path for path in dist.iterdir() if path.is_file())
+          if not files:
+              raise RuntimeError("No release files were assembled")
+
+          manifest = Path("release/release-manifest.tsv")
+          with manifest.open("w", encoding="utf-8") as output:
+              for path in files:
+                  digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                  print(f"{path.name}\t{path.stat().st_size}\t{digest}", file=output)
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ github.run_id }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish release to PyPI
+    needs:
+      - check-release
+      - assemble-release
+    if: needs.check-release.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/${{ needs.check-release.outputs.project }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-${{ github.run_id }}
+          path: release
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: release/dist/
+
+  verify:
+    name: Verify PyPI release
+    needs:
+      - check-release
+      - assemble-release
+      - publish
+    if: needs.check-release.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-${{ github.run_id }}
+          path: release
+
+      - name: Compare PyPI files with release manifest
+        env:
+          PROJECT: ${{ needs.check-release.outputs.project }}
+          VERSION: ${{ needs.check-release.outputs.version }}
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import time
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          expected = {}
+          manifest = Path("release/release-manifest.tsv")
+          for line in manifest.read_text(encoding="utf-8").splitlines():
+              filename, size, digest = line.split("\t")
+              expected[filename] = (int(size), digest)
+
+          project = urllib.parse.quote(os.environ["PROJECT"], safe="")
+          version = urllib.parse.quote(os.environ["VERSION"], safe="")
+          url = f"https://pypi.org/pypi/{project}/{version}/json"
+          request = urllib.request.Request(
+              url,
+              headers={"User-Agent": "tm-short-align-release-verify/1"},
+          )
+
+          payload = None
+          for delay in (0, 5, 10, 20, 30):
+              if delay:
+                  time.sleep(delay)
+              try:
+                  with urllib.request.urlopen(request, timeout=20) as response:
+                      payload = json.load(response)
+                  break
+              except Exception:
+                  if delay == 30:
+                      raise
+
+          actual = {
+              item["filename"]: (
+                  int(item["size"]),
+                  item["digests"]["sha256"],
+              )
+              for item in payload["urls"]
+          }
+
+          if actual != expected:
+              missing = sorted(expected.keys() - actual.keys())
+              unexpected = sorted(actual.keys() - expected.keys())
+              mismatched = sorted(
+                  name
+                  for name in expected.keys() & actual.keys()
+                  if expected[name] != actual[name]
+              )
+              raise RuntimeError(
+                  "PyPI release differs from manifest: "
+                  f"missing={missing}, unexpected={unexpected}, "
+                  f"mismatched={mismatched}"
+              )
+
+          for path in Path("release/dist").iterdir():
+              if path.is_file():
+                  digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                  if expected[path.name][1] != digest:
+                      raise RuntimeError(f"Local artifact hash changed: {path.name}")
+          PY
